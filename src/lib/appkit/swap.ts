@@ -22,7 +22,11 @@ import { AppKit, SwapChain } from "@circle-fin/app-kit";
 import { createCircleWalletsAdapter } from "@circle-fin/adapter-circle-wallets";
 
 import { clientEnv, serverEnv } from "@/lib/config";
-import type { FxToken } from "@/lib/fx";
+import {
+  isSupportedSwapRoute,
+  unsupportedSwapRouteMessage,
+  type FxToken,
+} from "@/lib/fx";
 
 // `config.kitKey` below is being deprecated on the SDK side in favor of a
 // unified `apiKey` field that accepts either a kit key or a plain API key —
@@ -78,6 +82,10 @@ export async function estimateSwap({
   tokenOut,
   amountIn,
 }: QuoteInput): Promise<QuoteResult> {
+  if (!isSupportedSwapRoute(tokenIn, tokenOut)) {
+    throw new Error(unsupportedSwapRouteMessage(tokenIn, tokenOut));
+  }
+
   const env = serverEnv();
   const result = await kit().estimateSwap({
     from: { adapter: adapter(), chain: chain(), address: walletAddress },
@@ -113,6 +121,10 @@ export async function executeSwap({
   slippageBps,
   stopLimit,
 }: ExecuteInput): Promise<ExecuteResult> {
+  if (!isSupportedSwapRoute(tokenIn, tokenOut)) {
+    throw new Error(unsupportedSwapRouteMessage(tokenIn, tokenOut));
+  }
+
   const env = serverEnv();
   const baseConfig = {
     kitKey: env.KIT_KEY,
