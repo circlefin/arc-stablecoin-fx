@@ -18,7 +18,7 @@
 
 "use client";
 
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { ArrowDown, Settings2 } from "lucide-react";
@@ -56,25 +56,35 @@ import {
 import { createClient } from "@/lib/supabase/client";
 
 type Balances = { usdc: string; eurc: string };
+type SwapInput = { from: FxToken; amountIn: string; slippageBps: number };
 
 export function SwapPanel({ userId, balances: initialBalances }: { userId: string; balances: Balances }) {
-  const [from, setFrom] = useState<FxToken>("USDC");
+  const [input, setInput] = useState<SwapInput>({ from: "USDC", amountIn: "", slippageBps: 50 });
+  const { from, amountIn, slippageBps } = input;
   const to = otherToken(from);
-  const [amountIn, setAmountIn] = useState("");
-  const [slippageBps, setSlippageBps] = useState<number>(50);
-  const [minOut, setMinOut] = useState("");
-  const [minOutTouched, setMinOutTouched] = useState(false);
-  const [quote, setQuote] = useState<QuoteState | null>(null);
-  const [quoting, setQuoting] = useState(false);
+  const [manualMinOut, setManualMinOut] = useState<string | null>(null);
+  const [quoted, setQuoted] = useState<{ input: SwapInput; result: QuoteState } | null>(null);
+  // Invalidate immediately, even during the debounce or when returning to a previous amount.
+  const quote = quoted?.input === input ? quoted.result : null;
+  const quoting = isPositiveDecimal(amountIn) && !quote;
+  const minOut = manualMinOut ?? (quote?.ok ? applySlippageFloor(quote.amountOut, slippageBps) : "");
   const [open, setOpen] = useState(false);
   const [flipping, setFlipping] = useState(false);
   const [executing, startExecute] = useTransition();
   const [balances, setBalances] = useState<Balances>(initialBalances);
   const [prevInitialBalances, setPrevInitialBalances] = useState<Balances>(initialBalances);
-  const requestId = useRef(0);
   const router = useRouter();
 
   const balanceFor = (t: FxToken) => (t === "USDC" ? balances.usdc : balances.eurc);
+
+  function updateInput(changes: Partial<SwapInput>) {
+    const next = { ...input, ...changes };
+    const amountOrTokenChanged = next.amountIn !== amountIn || next.from !== from;
+    if (!amountOrTokenChanged && next.slippageBps === slippageBps) return;
+    if (amountOrTokenChanged) setManualMinOut(null);
+    setInput(next);
+    setOpen(false);
+  }
 
   if (
     prevInitialBalances.usdc !== initialBalances.usdc ||
@@ -84,9 +94,10 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
     setBalances(initialBalances);
   }
 
-  const currentBalance = from === "USDC" ? balances.usdc : balances.eurc;
-  if (isPositiveDecimal(amountIn) && Number(amountIn) > Number(currentBalance)) {
-    setAmountIn(Number(currentBalance) > 0 ? currentBalance : "");
+  const currentBalance = balanceFor(from);
+  const insufficient = isPositiveDecimal(amountIn) && Number(amountIn) > Number(currentBalance);
+  if (insufficient) {
+    updateInput({ amountIn: Number(currentBalance) > 0 ? currentBalance : "" });
   }
 
   useEffect(() => {
@@ -113,51 +124,28 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
   }, [userId]);
 
   useEffect(() => {
-    const id = ++requestId.current;
+    if (!isPositiveDecimal(input.amountIn)) return;
+    let cancelled = false;
     const handle = window.setTimeout(async () => {
-      if (!isPositiveDecimal(amountIn)) {
-        if (id === requestId.current) {
-          setQuote(null);
-          setQuoting(false);
-        }
-        return;
-      }
-      setQuoting(true);
-      const result = await quoteSwap({ from, to, amountIn });
-      if (id !== requestId.current) return;
-      setQuote(result);
-      setQuoting(false);
-      if (result.ok && !minOutTouched) {
-        setMinOut(applySlippageFloor(result.amountOut, slippageBps));
-      }
+      const result = await quoteSwap({ from: input.from, to, amountIn: input.amountIn });
+      if (!cancelled) setQuoted({ input, result });
     }, 350);
-    return () => window.clearTimeout(handle);
-  }, [amountIn, from, to, slippageBps, minOutTouched]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [input, to]);
 
-  const insufficient = useMemo(() => {
-    if (!isPositiveDecimal(amountIn)) return false;
-    return Number(amountIn) > Number(balanceFor(from));
-  }, [amountIn, from, balances]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const canExecute =
-    quote?.ok &&
-    isPositiveDecimal(amountIn) &&
-    !insufficient &&
-    !quoting &&
-    !executing;
+  const canExecute = quote?.ok && isPositiveDecimal(amountIn) && !insufficient && !executing;
 
   function flipTokens() {
-    setFrom(to);
-    setAmountIn("");
-    setMinOut("");
-    setMinOutTouched(false);
-    setQuote(null);
+    updateInput({ from: to, amountIn: "" });
     setFlipping(true);
     setTimeout(() => setFlipping(false), 380);
   }
 
   function onExecute() {
-    if (!quote?.ok) return;
+    if (!open || !canExecute) return;
     startExecute(async () => {
       const result = await executeSwapAction({
         from,
@@ -169,10 +157,7 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
       setOpen(false);
       if (result.ok) {
         toast.success("Swap confirmed");
-        setAmountIn("");
-        setMinOut("");
-        setMinOutTouched(false);
-        setQuote(null);
+        updateInput({ amountIn: "" });
         router.refresh();
       } else {
         toast.error(result.error);
@@ -199,7 +184,7 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
                 </Label>
                 <Select
                   value={String(slippageBps)}
-                  onValueChange={(v) => setSlippageBps(Number(v))}
+                  onValueChange={(v) => updateInput({ slippageBps: Number(v) })}
                 >
                   <SelectTrigger className="h-9">
                     <SelectValue>
@@ -224,10 +209,7 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
                   inputMode="decimal"
                   placeholder="Floor price"
                   value={minOut}
-                  onChange={(e) => {
-                    setMinOut(e.target.value);
-                    setMinOutTouched(true);
-                  }}
+                  onChange={(e) => setManualMinOut(e.target.value)}
                   className="h-9"
                 />
               </div>
@@ -243,7 +225,7 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
               type="button"
               className="text-xs text-muted-foreground underline-offset-4 hover:underline disabled:cursor-not-allowed disabled:opacity-50 disabled:no-underline"
               disabled={Number(balanceFor(from)) === 0}
-              onClick={() => setAmountIn(String(balanceFor(from)))}
+              onClick={() => updateInput({ amountIn: currentBalance })}
             >
               Max
             </button>
@@ -261,12 +243,11 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
                   isPositiveDecimal(val) && Number(val) > Number(balance)
                     ? balance
                     : val;
-                setAmountIn(capped);
-                setMinOutTouched(false);
+                updateInput({ amountIn: capped });
               }}
               className="flex-1 min-w-0 bg-transparent text-3xl font-semibold outline-none placeholder:text-muted-foreground/40 disabled:cursor-not-allowed"
             />
-            <Select value={from} onValueChange={(v) => setFrom(v as FxToken)}>
+            <Select value={from} onValueChange={(v) => updateInput({ from: v as FxToken })}>
               <SelectTrigger className="h-9 w-auto rounded-full border-border bg-background px-3 text-sm font-medium shadow-sm shrink-0">
                 <SelectValue />
               </SelectTrigger>
@@ -406,7 +387,7 @@ export function SwapPanel({ userId, balances: initialBalances }: { userId: strin
             <Button variant="outline" onClick={() => setOpen(false)} disabled={executing}>
               Cancel
             </Button>
-            <Button onClick={onExecute} disabled={executing}>
+            <Button onClick={onExecute} disabled={!canExecute}>
               {executing ? "Executing…" : "Confirm"}
             </Button>
           </DialogFooter>
