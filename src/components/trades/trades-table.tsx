@@ -18,10 +18,11 @@
 
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, Copy, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 
+import { formatTradeTime } from "./trade-time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -63,6 +64,9 @@ const statusVariant: Record<SwapRow["status"], "default" | "secondary" | "destru
   failed: "destructive",
 };
 
+// React uses the server snapshot during hydration, then switches to local time.
+const subscribe = () => () => {};
+
 export function TradesTable({
   userId,
   initial,
@@ -72,6 +76,7 @@ export function TradesTable({
   initial: SwapRow[];
   initialTotal: number;
 }) {
+  const hydrated = useSyncExternalStore(subscribe, () => true, () => false);
   const [rows, setRows] = useState<SwapRow[]>(initial);
   const [total, setTotal] = useState<number>(initialTotal);
   const [page, setPage] = useState(1);
@@ -237,7 +242,7 @@ export function TradesTable({
               rows.map((row) => (
                 <tr key={row.id} className="border-t">
                   <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
-                    {new Date(row.created_at).toLocaleString()}
+                    {formatTradeTime(row.created_at, hydrated)}
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap">
                     {row.from_token} → {row.to_token}
